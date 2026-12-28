@@ -1,10 +1,15 @@
 # gemini-agent-sdk
 
-An **agentic harness** for Google's Gemini CLI — drive Gemini as a
-tool-using agent from Python: native `stream-json` parsing, a full
-tool-call event stream, MCP-server wiring, and approval modes.
+Drive Google's Gemini CLI as a tool-using agent from Python.
 
-This SDK wraps the `gemini` binary (from [`@google/gemini-cli`](https://www.npmjs.com/package/@google/gemini-cli)). It spawns the CLI in headless mode and streams typed JSONL events over stdout.
+## What you get
+
+- **You see every tool call as it happens.** `run()` streams typed events: each tool request, each tool result, errors, and a final result with token counts.
+- **What you read is what the model returned.** Events are parsed from the CLI's native `stream-json` output, not scraped from text.
+- **You decide what the agent may do.** Approval modes, and a per-run list of the MCP servers it is allowed to use.
+- **A run that hangs is ended.** Every run has a process timeout.
+
+It wraps the `gemini` binary (from [`@google/gemini-cli`](https://www.npmjs.com/package/@google/gemini-cli)), spawns it in headless mode, and reads typed JSONL events from stdout.
 
 > **Not the same as `gemini-cli-sdk`.** The PyPI package `gemini-cli-sdk`
 > ([`oneryalcin/gemini-cli-sdk`](https://github.com/oneryalcin/gemini-cli-sdk))
