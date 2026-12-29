@@ -27,7 +27,7 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 authors = [
-    {name = "Ben Amington"},
+    {name = "Benjamin Ethington"},
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
