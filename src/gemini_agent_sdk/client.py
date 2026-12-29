@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import AsyncIterator
@@ -28,7 +29,10 @@ class GeminiOptions:
     allowed_mcp_servers: list[str] = field(default_factory=list)
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
-    timeout: float = 600.0
+    # Wall-clock limit for one run, in seconds. A run that exceeds it is stopped,
+    # with the processes it started, and ends with a fatal ErrorEvent.
+    # None means no limit.
+    timeout: float | None = 600.0
     gemini_path: str | None = None
 
 
@@ -81,7 +85,9 @@ class GeminiCli:
     async def run(self, prompt: str) -> AsyncIterator[GeminiEvent]:
         """Run a prompt and stream typed events.
 
-        Yields GeminiEvent instances as they arrive from the CLI.
+        Yields GeminiEvent instances as they arrive from the CLI. If the run
+        exceeds ``options.timeout``, the CLI and the processes it started are
+        stopped and the last event is an ErrorEvent with ``fatal=True``.
         """
         args = self._build_args(prompt)
         env = self._build_env()
@@ -93,6 +99,9 @@ class GeminiCli:
             stderr=asyncio.subprocess.PIPE,
             cwd=self._options.cwd,
             env=env,
+            # POSIX: give the CLI its own process group so it can be ended
+            # together with its children. No effect on Windows.
+            start_new_session=True,
         )
 
         # Feed the prompt via stdin to avoid OS command-line length limits
@@ -100,19 +109,48 @@ class GeminiCli:
             process.stdin.write(prompt.encode("utf-8"))
             process.stdin.close()
 
+        # Read in a separate task so that the timeout still applies while the
+        # caller is busy handling an event. None marks the end of the stream.
+        queue: asyncio.Queue[GeminiEvent | None] = asyncio.Queue()
+        reader = asyncio.create_task(self._read_until_timeout(process, queue))
+
         try:
-            async for event in self._read_events(process):
+            while (event := await queue.get()) is not None:
                 yield event
+            await reader  # Re-raise any unexpected failure
         finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
             if process.returncode is None:
-                try:
-                    if sys.platform == "win32":
-                        process.kill()
-                    else:
-                        process.send_signal(signal.SIGTERM)
-                    await asyncio.wait_for(process.wait(), timeout=5.0)
-                except (ProcessLookupError, asyncio.TimeoutError):
-                    process.kill()
+                await _end_process_tree(process)
+
+    async def _read_until_timeout(
+        self,
+        process: asyncio.subprocess.Process,
+        queue: asyncio.Queue[GeminiEvent | None],
+    ) -> None:
+        """Queue the run's events, ending the run if it exceeds the timeout."""
+
+        async def read_all() -> None:
+            async for event in self._read_events(process):
+                queue.put_nowait(event)
+
+        timeout = self._options.timeout
+        try:
+            await asyncio.wait_for(read_all(), timeout)
+        except asyncio.TimeoutError:
+            await _end_process_tree(process)
+            queue.put_nowait(
+                ErrorEvent(
+                    message=(
+                        f"Gemini CLI run timed out after {timeout:g} seconds "
+                        "and was stopped"
+                    ),
+                    fatal=True,
+                )
+            )
+        finally:
+            queue.put_nowait(None)
 
     async def _read_events(
         self, process: asyncio.subprocess.Process
@@ -156,6 +194,8 @@ class GeminiCli:
         """Run a prompt and return the final result (non-streaming).
 
         Collects all events and returns a SyncResult with the response text.
+        Errors, including a timeout, do not raise: they appear as ErrorEvent
+        entries in ``SyncResult.events``.
         """
         events: list[GeminiEvent] = []
         response = ""
@@ -175,3 +215,54 @@ class GeminiCli:
             output_tokens=output_tokens,
             events=events,
         )
+
+
+async def _end_process_tree(process: asyncio.subprocess.Process) -> None:
+    """End the CLI and the processes it started."""
+    if sys.platform == "win32":
+        if process.returncode is not None:
+            return  # The pid may already belong to another process
+        # The CLI is usually a .cmd launcher, so killing only the direct child
+        # would leave the real CLI running. /T includes descendants.
+        taskkill = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe"
+        )
+        try:
+            await asyncio.to_thread(
+                subprocess.run,
+                [taskkill, "/F", "/T", "/PID", str(process.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Fall back to ending the direct child below
+        if process.returncode is None:
+            try:
+                process.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+    else:
+        # start_new_session made the CLI's pid its process group id.
+        try:
+            _signal_group(process.pid, signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            # Also ends children that ignored SIGTERM.
+            _signal_group(process.pid, signal.SIGKILL)
+
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5.0)
+    except asyncio.TimeoutError:
+        pass
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass  # Already gone (macOS reports EPERM for exited processes)

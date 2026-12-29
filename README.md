@@ -78,10 +78,24 @@ GeminiOptions(
     allowed_mcp_servers=["my-mcp"],  # MCP server names to enable
     cwd="/path/to/project",          # Working directory
     env={"API_KEY": "..."},          # Extra environment variables
-    timeout=600.0,                   # Process timeout in seconds
+    timeout=600.0,                   # Limit per run in seconds; None = no limit
     gemini_path="/path/to/gemini",   # Override binary path
 )
 ```
+
+### Timeout
+
+`timeout` limits the total wall-clock time of one run (default: 600 seconds).
+Pass `timeout=None` for no limit. A run that exceeds it is stopped, along with
+the processes it started, and its last event is an `ErrorEvent` with
+`fatal=True` and the message `Gemini CLI run timed out after 600 seconds and was
+stopped`. Events received before that are still delivered.
+
+Nothing is raised, so with `run_sync()` check `result.events` for a fatal
+`ErrorEvent`; `result.response` is empty if the CLI had not answered yet.
+
+Processes that deliberately detach themselves (a new session on Linux/macOS, or
+a parent that has already exited on Windows) are not stopped.
 
 ## MCP Server Integration
 
